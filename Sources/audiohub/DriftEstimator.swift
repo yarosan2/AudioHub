@@ -160,3 +160,24 @@ struct PairAligner {
         driftMs = autoDrift ? (left.correction - right.correction) * 1000 : 0
     }
 }
+
+/// Persists the user's stereo-pair offset — never the automatic correction on top of it, which
+/// only describes the current session's drift and would otherwise turn into a manual offset on
+/// the next launch.
+struct PairOffsetStore {
+    static let key = "pairBaseMs"
+    /// Before 0.5.2 the applied offset (user setting + drift) was stored under this key.
+    static let legacyKey = "pairDelayMs"
+    let defaults: UserDefaults
+
+    func load() -> Double {
+        if let v = defaults.object(forKey: Self.key) as? Double { return v }
+        return defaults.double(forKey: Self.legacyKey)
+    }
+
+    func save(_ aligner: PairAligner) {
+        if defaults.object(forKey: Self.key) as? Double != aligner.baseMs {
+            defaults.set(aligner.baseMs, forKey: Self.key)
+        }
+    }
+}

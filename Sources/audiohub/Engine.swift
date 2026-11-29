@@ -83,10 +83,9 @@ final class Engine: ObservableObject {
     /// How long the right speaker's feed is held back (negative: the left one), in ms — the
     /// offset actually applied: the user's setting plus the automatic drift correction.
     @Published private(set) var pairDelayMs: Double {
-        didSet {
-            UserDefaults.standard.set(pairDelayMs, forKey: "pairDelayMs")
-            splitter?.delayMs = pairDelayMs
-        }
+        // Not persisted: it includes this session's drift correction. The user's own setting
+        // (aligner.baseMs) is what gets saved, via PairOffsetStore.
+        didSet { splitter?.delayMs = pairDelayMs }
     }
     /// The pair's offset arithmetic (user setting, drift estimators, auto-align); see PairAligner.
     private var aligner = PairAligner(baseMs: 0)
@@ -124,7 +123,10 @@ final class Engine: ObservableObject {
         publishAligner()
     }
 
+    private let offsetStore = PairOffsetStore(defaults: .standard)
+
     private func publishAligner() {
+        offsetStore.save(aligner)
         if pairLatencyL != aligner.latencyL { pairLatencyL = aligner.latencyL }
         if pairLatencyR != aligner.latencyR { pairLatencyR = aligner.latencyR }
         if pairDriftMs != aligner.driftMs { pairDriftMs = aligner.driftMs }
@@ -239,7 +241,7 @@ final class Engine: ObservableObject {
         master = (UserDefaults.standard.object(forKey: "master") as? Double).map(Float.init) ?? 1
         pairLeft = UserDefaults.standard.string(forKey: "pairLeft") ?? ""
         pairRight = UserDefaults.standard.string(forKey: "pairRight") ?? ""
-        pairDelayMs = UserDefaults.standard.double(forKey: "pairDelayMs")
+        pairDelayMs = PairOffsetStore(defaults: .standard).load()
         pairAutoDrift = UserDefaults.standard.object(forKey: "pairAutoDrift") as? Bool ?? true
         aligner = PairAligner(baseMs: pairDelayMs, autoDrift: pairAutoDrift)
         refresh()
@@ -374,7 +376,8 @@ final class Engine: ObservableObject {
             } catch { l.stop(); throw error }
             let split = StereoSplitSink(left: l.sink, right: r.sink)
             // Drift is measured from the alignment the pair starts with.
-            aligner = PairAligner(baseMs: pairDelayMs, autoDrift: pairAutoDrift,
+            // Start from the user's setting, not from the previous session's corrected offset.
+            aligner = PairAligner(baseMs: aligner.baseMs, autoDrift: pairAutoDrift,
                                   fixedLatencyL: l.fixedLatency, fixedLatencyR: r.fixedLatency)
             publishAligner()
             l.observeLatency? { [weak self] sent, position, playing in

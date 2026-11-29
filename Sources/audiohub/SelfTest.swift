@@ -30,6 +30,7 @@ enum SelfTest {
         ("stereoDriftSlew", stereoDriftSlew),
         ("driftEstimator", driftEstimator),
         ("pairAlignment", pairAlignment),
+        ("pairOffsetPersistence", pairOffsetPersistence),
         ("httpValidation", httpValidation),
         ("httpServerLive", httpServerLive),
         ("chromecastFixture", chromecastFixture),
@@ -1297,6 +1298,39 @@ enum SelfTest {
         check("pair alignment control: without drift correction it drifts (\(String(format: "%.0f", noCorrection)) ms in an hour)", noCorrection > 40)
         let flipped = run(airplay, cast(8.84, 20, nil), flipSign: true, seed: 9)
         check("pair alignment control: a wrong sign doubles the error (\(String(format: "%.0f", flipped)) ms)", flipped > 80)
+    }
+
+    /// The saved offset is the user's setting; the session's drift correction is not saved.
+    static func pairOffsetPersistence() {
+        let suite = "audiohub.selftest.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { check("persistence: test defaults", false); return }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = PairOffsetStore(defaults: defaults)
+
+        // User sets 100 ms; the Chromecast on the left then drifts 30 ms later.
+        var a = PairAligner(baseMs: 0, fixedLatencyR: AirPlaySession.latencySeconds)
+        for t in 0 ..< 200 {
+            let lat = 8.84 + (t >= 100 ? 0.030 : 0)
+            a.report(leftSide: true, time: Double(t), sent: Double(t) + lat, position: Double(t), playing: true)
+            if t == 40 { a.setOffset(100) }
+        }
+        store.save(a)
+        check("persistence: drift was applied in the session (applied \(String(format: "%.0f", a.appliedMs)) ms = 100 + \(String(format: "%.0f", a.driftMs)))",
+              abs(a.driftMs - 30) < 2 && abs(a.appliedMs - 130) < 2)
+        check("persistence: what is saved and restored is the user's 100 ms, not 130", store.load() == 100)
+
+        // A new session (route restart or relaunch) starts from the user's setting.
+        let restarted = PairAligner(baseMs: store.load(), fixedLatencyR: AirPlaySession.latencySeconds)
+        check("persistence: next session starts at 100 ms with no correction", restarted.appliedMs == 100)
+
+        // Upgrade from ≤ 0.5.1: only the old key exists.
+        let legacySuite = suite + ".legacy"
+        if let old = UserDefaults(suiteName: legacySuite) {
+            old.set(-7090.0, forKey: PairOffsetStore.legacyKey)
+            check("persistence: an offset saved by an older version is still loaded",
+                  PairOffsetStore(defaults: old).load() == -7090)
+            old.removePersistentDomain(forName: legacySuite)
+        }
     }
 
     // MARK: ALAC
