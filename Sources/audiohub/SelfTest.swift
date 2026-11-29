@@ -34,6 +34,7 @@ enum SelfTest {
         ("chromecastFixture", chromecastFixture),
         ("streamBackpressure", streamBackpressure),
         ("streamIdleConnections", streamIdleConnections),
+        ("streamTimeline", streamTimeline),
         ("sampleRateHandoff", sampleRateHandoff),
         ("updateVersions", updateVersions),
         ("updateReleaseParsing", updateReleaseParsing),
@@ -228,6 +229,49 @@ enum SelfTest {
         check("sample rate: waitForAudioFormat sees the rate set on the audio thread", waited && server.sampleRate == 44_100)
         check("sample rate: readers only ever see 0 or the real rate", seen.isSubset(of: [0, 44_100]) && seenAir.isSubset(of: [0, 44_100]),
               "saw \(seen) / \(seenAir)")
+    }
+
+    /// The speaker's latency is "audio sent − its playback position", so "audio sent" must be one
+    /// timeline: counted once per block whatever the number of connections, and not restarted
+    /// when another connection (a parallel or repeated GET) arrives.
+    static func streamTimeline() {
+        guard let server = try? PCMStreamServer() else { check("timeline: server starts", false); return }
+        defer { server.stop() }
+        server.allow(client: "127.0.0.1")
+        let request = "GET \(server.path) HTTP/1.1\r\nHost: x\r\n\r\n"
+        var readers: [Int32] = []
+        let stop = DispatchSemaphore(value: 0)
+        func connect() {
+            let fd = TCPClient.open(port: server.port)
+            _ = request.utf8CString.withUnsafeBufferPointer { send(fd, $0.baseAddress, $0.count - 1, 0) }
+            readers.append(fd)
+            Thread.detachNewThread {
+                var b = [UInt8](repeating: 0, count: 65_536)
+                while stop.wait(timeout: .now()) == .timedOut { if recv(fd, &b, b.count, 0) <= 0 { break } }
+            }
+        }
+        var block = [Float](repeating: 0.01, count: 4_800 * 2)   // 100 ms
+        func produce(seconds: Double) {
+            for _ in 0 ..< Int(seconds * 10) {
+                block.withUnsafeBufferPointer { server.consume($0.baseAddress!, frames: 4_800, sampleRate: 48_000) }
+                usleep(30_000)
+            }
+            usleep(200_000)   // let the last blocks drain
+        }
+        produce(seconds: 0.5)                       // nobody listening yet: not on the timeline
+        let before = server.streamedSeconds()
+        connect(); usleep(200_000)
+        produce(seconds: 2)
+        let afterFirst = server.streamedSeconds()
+        connect(); usleep(200_000)                  // a second, parallel GET
+        produce(seconds: 1)
+        let afterSecond = server.streamedSeconds()
+        for _ in readers { stop.signal() }
+        readers.forEach { shutdown($0, SHUT_RDWR); close($0) }
+        check("timeline: audio before the first client is not counted (\(String(format: "%.2f", before)) s)", before == 0)
+        check("timeline: one client → 2 s sent (\(String(format: "%.2f", afterFirst)) s)", abs(afterFirst - 2) < 0.15)
+        check("timeline: a second connection neither restarts nor double-counts it (\(String(format: "%.2f", afterSecond)) s, expected 3)",
+              abs(afterSecond - 3) < 0.15)
     }
 
     /// Connections that never send a request must not pile up or lock the speaker out.

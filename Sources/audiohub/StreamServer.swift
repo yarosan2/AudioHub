@@ -35,12 +35,16 @@ final class PCMStreamServer: AudioSink {
     private var maxInFlightSeen = 0
     /// Connections waiting for their request headers (touched only on `queue`).
     private var pending: [ObjectIdentifier: NWConnection] = [:]
-    /// Audio bytes handed to the most recent streaming client since its stream began.
-    private var streamedBytes = 0
+    /// The stream's timeline: audio bytes delivered since the first client started listening.
+    /// Counted once per block however many connections receive it, and not restarted when a
+    /// further connection (parallel or repeated GET) arrives: the speaker's playback position keeps
+    /// running across reconnects, so its latency must be measured against one continuous timeline.
+    private var timelineBytes = 0
+    private var timelineStarted = false
 
-    /// Seconds of audio sent to the current client (what its currentTime counts against).
+    /// Seconds of audio on the stream's timeline (what the speaker's currentTime counts against).
     func streamedSeconds() -> Double {
-        queue.sync { let r = rate.value; return r > 0 ? Double(streamedBytes) / (r * 4) : 0 }
+        queue.sync { let r = rate.value; return r > 0 ? Double(timelineBytes) / (r * 4) : 0 }
     }
     private var refusedConnections = 0
     private var headerTimeouts = 0
@@ -184,6 +188,7 @@ final class PCMStreamServer: AudioSink {
             log("stream: clients=\(clients.count) sent=\(statBytes / 1024) KB peak=\(String(format: "%.2f", Double(statPeak) / 32767))")
             statBytes = 0; statPeak = 0; statSince = Date()
         }
+        if timelineStarted { timelineBytes += chunk.count }
         for (key, client) in clients {
             if client.inFlight + chunk.count > maxInFlightBytes {
                 // The speaker stopped reading (stalled, or the network can't keep up).
@@ -194,7 +199,6 @@ final class PCMStreamServer: AudioSink {
                 continue
             }
             client.inFlight += chunk.count
-            streamedBytes += chunk.count
             maxInFlightSeen = max(maxInFlightSeen, client.inFlight)
             let size = chunk.count
             client.connection.send(content: chunk, completion: .contentProcessed { [weak self, weak client] err in
@@ -273,7 +277,7 @@ final class PCMStreamServer: AudioSink {
             response.append(Self.wavHeader(sampleRate: UInt32(r > 0 ? r : 48_000)))
             c.send(content: response, completion: .contentProcessed { _ in })
             self.clients[key] = Client(c)
-            self.streamedBytes = 0
+            self.timelineStarted = true
         }
     }
 
