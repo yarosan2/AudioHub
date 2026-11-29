@@ -59,6 +59,11 @@ final class CastSession {
     private var requestID = 1
     private var transportID: String?
     private var sessionID: String?
+    private var mediaSessionID: Int?
+    private var statusPoll: DispatchSourceTimer?
+    /// Playback position reports: (currentTime in the stream, playerState). Polled about once
+    /// a second while a media session exists (and also sent by the speaker on state changes).
+    var onPlayback: ((Double, String) -> Void)?
     /// Builds the media URL from (our LAN IP, the speaker's IP).
     private var mediaURL: ((String, String) -> String)?
     private var heartbeat: DispatchSourceTimer?
@@ -121,9 +126,23 @@ final class CastSession {
         queue.sync {
             if let sessionID { send(NS.receiver, ["type": "STOP", "sessionId": sessionID, "requestId": nextID()], to: "receiver-0") }
             heartbeat?.cancel()
+            statusPoll?.cancel()
         }
         Thread.sleep(forTimeInterval: 0.3)
         connection?.cancel()
+    }
+
+    private var lastPlayerState: String?
+
+    private func startStatusPolling() {
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 1, repeating: 1)
+        t.setEventHandler { [weak self] in
+            guard let self, let tid = self.transportID, let mid = self.mediaSessionID else { return }
+            self.send(NS.media, ["type": "GET_STATUS", "mediaSessionId": mid, "requestId": self.nextID()], to: tid)
+        }
+        t.resume()
+        statusPoll = t
     }
 
     func setVolume(_ level: Double) {
@@ -184,9 +203,17 @@ final class CastSession {
                 ],
             ], to: tid)
         case (NS.media, "MEDIA_STATUS"):
-            if let s = (json["status"] as? [[String: Any]])?.first, let state = s["playerState"] as? String {
+            guard let s = (json["status"] as? [[String: Any]])?.first else { break }
+            if let id = s["mediaSessionId"] as? Int, mediaSessionID == nil {
+                mediaSessionID = id
+                startStatusPolling()
+            }
+            let state = s["playerState"] as? String
+            if let state, state != lastPlayerState {
+                lastPlayerState = state
                 onStatus?("player: \(state)\((s["idleReason"] as? String).map { " (\($0))" } ?? "")")
             }
+            if let t = s["currentTime"] as? Double { onPlayback?(t, state ?? lastPlayerState ?? "") }
         case (NS.media, "LOAD_FAILED"), (NS.media, "LOAD_CANCELLED"), (NS.media, "INVALID_REQUEST"),
              (NS.receiver, "LAUNCH_ERROR"):
             onStatus?("error: \(json)")

@@ -35,6 +35,13 @@ final class PCMStreamServer: AudioSink {
     private var maxInFlightSeen = 0
     /// Connections waiting for their request headers (touched only on `queue`).
     private var pending: [ObjectIdentifier: NWConnection] = [:]
+    /// Audio bytes handed to the most recent streaming client since its stream began.
+    private var streamedBytes = 0
+
+    /// Seconds of audio sent to the current client (what its currentTime counts against).
+    func streamedSeconds() -> Double {
+        queue.sync { let r = rate.value; return r > 0 ? Double(streamedBytes) / (r * 4) : 0 }
+    }
     private var refusedConnections = 0
     private var headerTimeouts = 0
 
@@ -187,6 +194,7 @@ final class PCMStreamServer: AudioSink {
                 continue
             }
             client.inFlight += chunk.count
+            streamedBytes += chunk.count
             maxInFlightSeen = max(maxInFlightSeen, client.inFlight)
             let size = chunk.count
             client.connection.send(content: chunk, completion: .contentProcessed { [weak self, weak client] err in
@@ -265,6 +273,7 @@ final class PCMStreamServer: AudioSink {
             response.append(Self.wavHeader(sampleRate: UInt32(r > 0 ? r : 48_000)))
             c.send(content: response, completion: .contentProcessed { _ in })
             self.clients[key] = Client(c)
+            self.streamedBytes = 0
         }
     }
 

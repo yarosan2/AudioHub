@@ -94,6 +94,13 @@ func buildRoute(app: String, dest: String) throws {
         }
         let session = CastSession(device: dev)
         session.onStatus = { log("[\(dev.name)] \($0)") }
+        if ProcessInfo.processInfo.environment["AUDIOHUB_DRIFT_LOG"] != nil {
+            let t0 = Date()
+            session.onPlayback = { current, state in
+                let sent = server.streamedSeconds()
+                print(String(format: "DRIFT %.3f %.4f %.4f %@", Date().timeIntervalSince(t0), sent, current, state))
+            }
+        }
         let port = server.port, path = server.path
         session.play { ip, speaker in
             server.allow(client: speaker)

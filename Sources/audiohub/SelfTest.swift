@@ -27,6 +27,8 @@ enum SelfTest {
         ("alacFraming", alacFraming),
         ("airplayResend", airplayResend),
         ("stereoDelay", stereoDelay),
+        ("stereoDriftSlew", stereoDriftSlew),
+        ("driftEstimator", driftEstimator),
         ("httpValidation", httpValidation),
         ("httpServerLive", httpServerLive),
         ("chromecastFixture", chromecastFixture),
@@ -1047,6 +1049,128 @@ enum SelfTest {
         }
         sem.wait()
         return out
+    }
+
+    /// Small delay changes (drift corrections) glide: no step in the signal, exact at the end.
+    static func stereoDriftSlew() {
+        let l = CaptureSink(), r = CaptureSink()
+        let s = StereoSplitSink(left: l, right: r)
+        s.delayMs = 100
+        // Phase computed in Double: Float loses precision at large sample indices.
+        let tone = { (i: Int) -> Float in Float(0.5 * sin(2 * Double.pi * 440 * Double(i) / 48_000)) }
+        // 2 s settle, then a +3 ms correction (144 samples) that must glide for ~3 s.
+        // (runSplitter calls atFrame at 512-frame block starts: 96 256 = 188 × 512.)
+        let correctionAt = 96_256
+        runSplitter(s, frames: 48_000 * 8, input: tone, atFrame: { i in if i == correctionAt { s.correctionMs = 3 } })
+        let out = r.left
+        let natural = Float(2 * 0.5 * sin(Double.pi * 440 / 48_000))   // the tone's own max step
+        let maxStep = zip(out[48_000...].dropFirst(), out[48_000...]).map { abs($0 - $1) }.max() ?? 1
+        check("drift slew: +3 ms correction glides without a step (max step \(String(format: "%.4f", maxStep)) vs tone's own \(String(format: "%.4f", natural)))",
+              maxStep < natural * 1.01)
+        // At the end the right side is the tone delayed by exactly 103 ms (4944 samples).
+        let end = out.count - 1000
+        let err = (end ..< out.count).map { abs(out[$0] - tone($0 - 4_944)) }.max() ?? 1
+        check("drift slew: ends exactly at the new delay (max error \(String(format: "%.5f", err)))", err < 0.001)
+        // While gliding the rate changes by at most 0.1 %: 144 samples need ≥ 144 000 samples.
+        let mid = correctionAt + 100_000
+        let errMid = (mid ..< mid + 1000).map { abs(out[$0] - tone($0 - 4_944)) }.max() ?? 0
+        check("drift slew: no faster than 0.1 % (still gliding 2 s after the change)", errMid > 0.01)
+        let before = (correctionAt - 1000 ..< correctionAt).map { abs(out[$0] - tone($0 - 4_800)) }.max() ?? 1
+        check("drift slew: before the change the delay was the old one (sanity)", before < 0.001)
+    }
+
+    /// Deterministic noise for reproducible estimator tests.
+    struct SeededRandom: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+        mutating func gaussian() -> Double {
+            let u1 = Double.random(in: Double.ulpOfOne ..< 1, using: &self), u2 = Double.random(in: 0 ..< 1, using: &self)
+            return (-2 * log(u1)).squareRoot() * cos(2 * .pi * u2)
+        }
+    }
+
+    /// One hour of synthetic reports with the noise measured on a real Xiaomi speaker (heavier:
+    /// Gaussian ±7.5 ms plus 2 % late replies of +40 ms).
+    static func driftEstimator() {
+        var rng = SeededRandom(state: 42)
+        var est = DriftEstimator()
+        let base = 8.84, drift = 20e-6          // 20 ppm ≈ 72 ms/h (fastest drift seen)
+        func trueLatency(_ t: Double) -> Double { base + drift * t + (t >= 1_800 ? 0.3 : 0) }   // +300 ms rebuffer
+        var worstTrack = 0.0, worstConsistency = 0.0, changes = 0, last = 0.0
+        var refError = 0.0, rebufferErr = 1.0, recalErr = 1.0
+        var recalTruth: Double?
+        for t in 0 ..< 3_600 {
+            let time = Double(t)
+            let buffering = (5 ..< 12).contains(t) || (1_800 ..< 1_806).contains(t)
+            var noise = rng.gaussian() * 0.0075
+            if Double.random(in: 0 ..< 1, using: &rng) < 0.02 { noise += 0.04 }
+            let sent = time + trueLatency(time)
+            let hadReference = est.reference != nil
+            est.add(time: time, sent: sent, position: sent - trueLatency(time) - noise, playing: !buffering)
+            if !hadReference, let r = est.reference { refError = abs(r - trueLatency(time - 60)) }   // ref ≈ window centre
+            if let lat = est.latency, let ref = est.reference {
+                // Latency estimate vs truth half a window back (the median's natural lag). For a
+                // minute after the rebuffer "60 s back" still points before the jump, so that
+                // stretch is checked separately (rebufferErr).
+                let settledAfterJump = !(1_800 ..< 1_870).contains(t)
+                if settledAfterJump { worstTrack = max(worstTrack, abs(lat - trueLatency(time - 60))) }
+                worstConsistency = max(worstConsistency, abs(est.correction - (lat - ref)))
+            }
+            if t == 1_840 { rebufferErr = abs((est.latency ?? 0) - trueLatency(time - 10)) }
+            if t == 2_400 { est.recalibrate(); recalTruth = trueLatency(time) }
+            if t == 3_599, let rt = recalTruth { recalErr = abs(est.correction - (trueLatency(time - 60) - rt)) }
+            if est.correction != last { changes += 1; last = est.correction }
+        }
+        check("drift estimator: latency tracked within ±3 ms for an hour (worst \(String(format: "%.1f", worstTrack * 1000)) ms)", worstTrack < 0.003)
+        check("drift estimator: correction = latency − reference within the 1 ms deadband (worst \(String(format: "%.2f", worstConsistency * 1000)) ms)",
+              worstConsistency <= 0.001 + 1e-9)
+        check("drift estimator: reference within ±2 ms of the true latency (\(String(format: "%.1f", refError * 1000)) ms)", refError < 0.002)
+        check("drift estimator: a 300 ms rebuffer is followed within 40 s (error \(String(format: "%.1f", rebufferErr * 1000)) ms)", rebufferErr < 0.005)
+        check("drift estimator: after recalibration, tracks the change since then (error \(String(format: "%.1f", recalErr * 1000)) ms)", recalErr < 0.003)
+        check("drift estimator: corrections change rarely despite noise (\(changes) changes in 1 h)", changes < 100)
+
+        var quiet = DriftEstimator()
+        var moves = 0, lastQ = 0.0, worstQ = 0.0
+        for t in 0 ..< 3_600 {
+            let sent = Double(t) + 8.84
+            quiet.add(time: Double(t), sent: sent, position: Double(t) - rng.gaussian() * 0.0075, playing: true)
+            worstQ = max(worstQ, abs(quiet.correction))
+            if quiet.correction != lastQ { moves += 1; lastQ = quiet.correction }
+        }
+        // Same bound as tracking (3 ms): well below what can be set by ear (±10 ms with clicks).
+        check("drift estimator: no drift → correction stays within ±3 ms (worst \(String(format: "%.1f", worstQ * 1000)) ms, \(moves) changes)",
+              worstQ < 0.003)
+        // Real reports recorded from a Xiaomi speaker (Tests/Fixtures/chromecast-latency-xiaomi.txt).
+        let url = URL(fileURLWithPath: fixturesDir).appendingPathComponent("chromecast-latency-xiaomi.txt")
+        if let text = try? String(contentsOf: url, encoding: .utf8) {
+            let rows = text.split(separator: "\n").filter { !$0.hasPrefix("#") }.compactMap { line -> (Double, Double, Double, Bool)? in
+                let f = line.split(separator: " ")
+                guard f.count == 4, let t = Double(f[0]), let sent = Double(f[1]), let pos = Double(f[2]) else { return nil }
+                return (t, sent, pos, f[3] == "PLAYING")
+            }
+            // Least-squares line through the playing reports after settling = "true" latency.
+            let pts = rows.filter { $0.3 && $0.0 > 20 }.map { ($0.0, $0.1 - $0.2) }
+            let n = Double(pts.count), mt = pts.map(\.0).reduce(0, +) / n, ml = pts.map(\.1).reduce(0, +) / n
+            let slope = pts.map { ($0.0 - mt) * ($0.1 - ml) }.reduce(0, +) / pts.map { ($0.0 - mt) * ($0.0 - mt) }.reduce(0, +)
+            var real = DriftEstimator(), worst = 0.0, checked = 0
+            for (t, sent, pos, playing) in rows {
+                real.add(time: t, sent: sent, position: pos, playing: playing)
+                if let lat = real.latency { worst = max(worst, abs(lat - (ml + slope * (t - 60 - mt)))); checked += 1 }
+            }
+            check("drift estimator, real Xiaomi reports: within ±2 ms of the trend (worst \(String(format: "%.2f", worst * 1000)) ms over \(checked) estimates)",
+                  checked > 60 && worst < 0.002)
+        } else {
+            check("fixture: chromecast-latency-xiaomi.txt present", false, "not found at \(url.path)")
+        }
+        var paused = DriftEstimator()
+        for t in 0 ..< 600 { paused.add(time: Double(t), sent: Double(t) + 9, position: 0, playing: false) }
+        check("drift estimator: ignores reports while not playing", paused.correction == 0 && paused.latency == nil)
     }
 
     // MARK: ALAC
