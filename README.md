@@ -94,12 +94,25 @@ music, not for video.
 
 1. Open **Stereo pair** at the bottom of the menu and choose the left and right speakers.
 2. Choose **Stereo pair** as the destination of an app.
-3. Turn on **Calibration clicks**. Every second there is a click and every 10 seconds a long
-   beep. First line up the beeps with `« »` (100 ms steps), then the clicks with `‹ ›` (10 ms).
-4. Turn the clicks off and balance the two volumes.
+3. Wait until the line under the offset shows both speakers' delays (about 20 s for a
+   Chromecast), then press **Align automatically**.
+4. Optional fine-tuning by ear: turn on **Calibration clicks** — a click every second, a long
+   beep every 10 seconds — and nudge the offset with `‹ ›` (10 ms) or `« »` (100 ms) until
+   they sound as one. Turn the clicks off and balance the two volumes.
 
-Chromecast decides itself how much to buffer, and the two speakers run on different clocks, so
-the alignment can drift — after a pause or rebuffering re-check it with the clicks.
+**How alignment works.** A Chromecast buffers several seconds and decides itself how much;
+AudioHub measures that delay by comparing the audio it has sent with the playback position
+the speaker reports. An AirPlay speaker plays with the delay AudioHub sets (1.75 s). The
+offset is the difference.
+
+**Drift correction** (*Auto-correct drift*, on by default). A Chromecast plays on its own clock,
+so without correction a pair drifts apart by tens of milliseconds per hour, and a rebuffer can
+shift it by much more. AudioHub keeps measuring and moves the offset by itself: slow drift is
+followed by gliding the delay (at most 0.1 % speed change, inaudible), a rebuffer is caught up
+within about half a minute. The slider shows the offset in effect and the line below shows the
+current automatic correction. Moving the offset yourself makes that the new reference; your
+setting — not the correction — is what is remembered for next time. Reports received while the
+speaker is cut off from the stream are ignored.
 
 ### Command line
 
@@ -207,8 +220,9 @@ scenarios with real speakers.
 
 - AirPlay speakers that require pairing or encryption (e.g. HomePod) are not supported.
 - Chromecast latency is set by the speaker and cannot be lowered from the sender side.
-- Stereo pair: the offset is set by hand; clock drift between the two speakers is not yet
-  corrected automatically.
+- Stereo pair: alignment is as good as the speaker's position reports — within a few
+  milliseconds in testing, not sample-exact. A Chromecast that loses the stream does not
+  reconnect by itself (tested on a Xiaomi speaker); the route has to be restarted.
 - Safari's web audio comes from a WebKit process shared by all WebKit apps.
 - On a Mac with two network interfaces on the same subnet AudioHub tries each in turn.
 
