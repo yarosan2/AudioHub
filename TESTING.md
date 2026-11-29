@@ -84,10 +84,19 @@ Use a long, steady source (a music stream, or `say -o test.aiff "…"` + `afplay
    it does not hang, and other routes keep playing.
 
 ### Stereo pair
-1. Pair two speakers, turn on calibration clicks, line them up.
-2. Drag the offset slider back and forth with music playing. **Expect:** the sound shifts
-   without clicks or pops.
-3. Leave it playing for an hour; note how far it drifts (re-check with the clicks).
+1. Pair two speakers and route an app to the pair. **Expect:** after about 40 s (Xiaomi: the
+   speaker buffers for ~10 s, then AudioHub waits 15 s and needs 11 reports) the line under the
+   offset shows both delays — a Chromecast around 8–9 s, AirPlay 1.75 s.
+2. Press **Align automatically**. **Expect:** offset ≈ the difference of the two delays (on a
+   Xiaomi + Defunc pair about −7090 ms); with **Calibration clicks** on, the two speakers' clicks
+   and beeps sound as one (fine-tune with `‹ ›` if needed).
+3. Drag the offset slider back and forth with music playing. **Expect:** the sound shifts
+   without clicks or pops; the automatic correction shown in the line resets to 0.
+4. Leave it playing for an hour with **Auto-correct drift** on. **Expect:** the clicks stay
+   together; the line shows the correction slowly growing (tens of ms per hour on a Xiaomi).
+   Control: with Auto-correct off they drift apart by about as much.
+5. Quit and reopen AudioHub. **Expect:** the offset comes back as you last set it, without the
+   previous session's automatic correction.
 
 ### Updates
 1. `audiohub check-update` prints the installed version, whether this is a release build,

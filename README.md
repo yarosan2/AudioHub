@@ -94,8 +94,9 @@ music, not for video.
 
 1. Open **Stereo pair** at the bottom of the menu and choose the left and right speakers.
 2. Choose **Stereo pair** as the destination of an app.
-3. Wait until the line under the offset shows both speakers' delays (about 20 s for a
-   Chromecast), then press **Align automatically**.
+3. Wait until the line under the offset shows both speakers' delays — for a Chromecast about
+   40 s after playback starts (it buffers first, then AudioHub needs a few reports) — then
+   press **Align automatically**.
 4. Optional fine-tuning by ear: turn on **Calibration clicks** — a click every second, a long
    beep every 10 seconds — and nudge the offset with `‹ ›` (10 ms) or `« »` (100 ms) until
    they sound as one. Turn the clicks off and balance the two volumes.
