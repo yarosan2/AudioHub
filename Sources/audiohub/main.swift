@@ -96,9 +96,12 @@ func buildRoute(app: String, dest: String) throws {
         session.onStatus = { log("[\(dev.name)] \($0)") }
         if ProcessInfo.processInfo.environment["AUDIOHUB_DRIFT_LOG"] != nil {
             let t0 = Date()
+            let dropAt = ProcessInfo.processInfo.environment["AUDIOHUB_TEST_DROP_AT"].flatMap(Double.init)
+            var dropped = false
             session.onPlayback = { current, state in
-                let sent = server.streamedSeconds()
-                print(String(format: "DRIFT %.3f %.4f %.4f %@", Date().timeIntervalSince(t0), sent, current, state))
+                let t = Date().timeIntervalSince(t0)
+                if let dropAt, !dropped, t >= dropAt { dropped = true; server.dropClientsForTesting(); print(String(format: "DROPPED %.1f", t)) }
+                print(String(format: "DRIFT %.3f %.4f %.4f %@ %d", t, server.streamedSeconds(), current, state, server.hasClients() ? 1 : 0))
             }
         }
         let port = server.port, path = server.path

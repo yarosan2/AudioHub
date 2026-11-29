@@ -34,6 +34,13 @@ AUDIOHUB_DUMP_HTTP_DIR=/tmp/http ./run.sh route <app>=cast:<speaker> --seconds 1
 Every incoming request is saved byte for byte; anonymize it as described in
 `Tests/Fixtures/README.md` before committing.
 
+### Recording Chromecast latency (and an outage)
+
+```bash
+AUDIOHUB_DRIFT_LOG=1 ./run.sh route <app>=cast:<speaker> --seconds 240                     # latency reports
+AUDIOHUB_DRIFT_LOG=1 AUDIOHUB_TEST_DROP_AT=40 ./run.sh route <app>=cast:<speaker> --seconds 90 # + drop the stream at 40 s
+```
+
 ### Under ThreadSanitizer
 
 ```bash

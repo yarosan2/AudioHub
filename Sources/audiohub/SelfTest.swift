@@ -268,12 +268,25 @@ enum SelfTest {
         connect(); usleep(200_000)                  // a second, parallel GET
         produce(seconds: 1)
         let afterSecond = server.streamedSeconds()
+        // The connection breaks; audio keeps coming for 1 s with nobody to receive it; then reconnect.
+        server.dropClientsForTesting()
+        usleep(100_000)
+        let nobodyConnected = !server.hasClients()
+        produce(seconds: 1)
+        let duringOutage = server.streamedSeconds()
+        connect(); usleep(200_000)
+        produce(seconds: 1)
+        let afterReconnect = server.streamedSeconds()
         for _ in readers { stop.signal() }
         readers.forEach { shutdown($0, SHUT_RDWR); close($0) }
         check("timeline: audio before the first client is not counted (\(String(format: "%.2f", before)) s)", before == 0)
         check("timeline: one client → 2 s sent (\(String(format: "%.2f", afterFirst)) s)", abs(afterFirst - 2) < 0.15)
         check("timeline: a second connection neither restarts nor double-counts it (\(String(format: "%.2f", afterSecond)) s, expected 3)",
               abs(afterSecond - 3) < 0.15)
+        check("timeline: audio nobody received is not counted (\(String(format: "%.2f", duringOutage)) s during the outage, expected 3)",
+              nobodyConnected && abs(duringOutage - 3) < 0.15)
+        check("timeline: after reconnecting it continues from there (\(String(format: "%.2f", afterReconnect)) s, expected 4)",
+              abs(afterReconnect - 4) < 0.15)
     }
 
     /// Connections that never send a request must not pile up or lock the speaker out.
@@ -1223,6 +1236,33 @@ enum SelfTest {
             check("drift estimator, real Xiaomi reports: early estimates within ±5 ms (worst \(String(format: "%.2f", worstEarly * 1000)) ms)", worstEarly < 0.005)
         } else {
             check("fixture: chromecast-latency-xiaomi.txt present", false, "not found at \(url.path)")
+        }
+        // Real disconnect (Tests/Fixtures/chromecast-disconnect-xiaomi.txt): the speaker plays out
+        // its buffer, then stops. Reports without a connected client must not move the correction.
+        let durl = URL(fileURLWithPath: fixturesDir).appendingPathComponent("chromecast-disconnect-xiaomi.txt")
+        if let text = try? String(contentsOf: durl, encoding: .utf8) {
+            let rows = text.split(separator: "\n").filter { !$0.hasPrefix("#") }.compactMap { line -> (Double, Double, Double, Bool, Bool)? in
+                let f = line.split(separator: " ")
+                guard f.count == 5, let t = Double(f[0]), let sent = Double(f[1]), let pos = Double(f[2]) else { return nil }
+                return (t, sent, pos, f[3] == "PLAYING", f[4] == "1")
+            }
+            func replay(gateOnConnection: Bool) -> (before: Double, worstAfter: Double) {
+                var a = PairAligner(baseMs: 0, fixedLatencyR: AirPlaySession.latencySeconds)
+                var aligned = false, before = 0.0, worst = 0.0
+                for (t, sent, pos, playing, connected) in rows {
+                    a.report(leftSide: true, time: t, sent: sent, position: pos, playing: playing && (connected || !gateOnConnection))
+                    if !aligned, a.canAutoAlign, t > 30 { a.autoAlign(); aligned = true }
+                    if connected { before = a.driftMs } else { worst = max(worst, abs(a.driftMs - before)) }
+                }
+                return (before, worst)
+            }
+            let gated = replay(gateOnConnection: true), ungated = replay(gateOnConnection: false)
+            check("real disconnect: while the speaker plays out its buffer the correction does not move (\(String(format: "%.1f", gated.worstAfter)) ms)",
+                  gated.worstAfter < 1)
+            check("real disconnect, control: counting those reports would swing it by \(String(format: "%.0f", ungated.worstAfter)) ms",
+                  ungated.worstAfter > 500)
+        } else {
+            check("fixture: chromecast-disconnect-xiaomi.txt present", false, "not found at \(durl.path)")
         }
         var paused = DriftEstimator()
         for t in 0 ..< 600 { paused.add(time: Double(t), sent: Double(t) + 9, position: 0, playing: false) }

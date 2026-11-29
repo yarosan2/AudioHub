@@ -457,7 +457,11 @@ final class Engine: ObservableObject {
                 server.stop()
                 DispatchQueue.global().async { session.stop() }
             }, setVolume: { session.setVolume($0) }, observeLatency: { handler in
-                session.onPlayback = { position, state in handler(server.streamedSeconds(), position, state == "PLAYING") }
+                // Reports only count while the stream is being delivered: during an outage the
+                // speaker just plays out its buffer, which says nothing about the live latency.
+                session.onPlayback = { position, state in
+                    handler(server.streamedSeconds(), position, state == "PLAYING" && server.hasClients())
+                }
             })
         }
         if dest.hasPrefix("airplay:") {
