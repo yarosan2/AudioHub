@@ -67,6 +67,13 @@ struct DriftEstimator {
         update()
     }
 
+    /// Best current latency: the full-window median, or a quick one from at least `jumpWindow`
+    /// reports while the window is still filling (for aligning the speakers right away).
+    var currentLatency: Double? {
+        if let latency { return latency }
+        return samples.count >= jumpWindow ? Self.median(samples[...]) : nil
+    }
+
     /// Make the current latency the new zero (the user just lined the speakers up by ear).
     mutating func recalibrate() {
         reference = latency

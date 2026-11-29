@@ -47,6 +47,8 @@ final class AirPlaySession: AudioSink {
     private static let framesPerPacket = 352
     private static let outputRate = 44_100.0
     private static let latencyFrames: UInt32 = 77_175  // ≈1.75 s, the classic RAOP default
+    /// How late an AirPlay speaker plays what we send (we set it; it does not drift).
+    static var latencySeconds: Double { Double(latencyFrames) / outputRate }
 
     let device: AirPlayDevice
     var onStatus: ((String) -> Void)?

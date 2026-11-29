@@ -187,15 +187,42 @@ struct StereoPairPanel: View {
                 }
                 HStack(spacing: 4) {
                     nudge(-100, "«"); nudge(-10, "‹")
-                    Slider(value: $engine.pairDelayMs, in: -20000 ... 20000, step: 10).controlSize(.mini)
+                    Slider(value: Binding(get: { engine.pairDelayMs }, set: { engine.setPairDelay($0) }),
+                           in: -20000 ... 20000, step: 10).controlSize(.mini)
                     nudge(10, "›"); nudge(100, "»")
                 }
+            }
+
+            HStack {
+                Toggle(L("Auto-correct drift"), isOn: $engine.pairAutoDrift).font(.caption)
+                    .help(L("Follows the Chromecast's clock drift and rebuffering so the pair stays aligned"))
+                Spacer()
+                Button(L("Align automatically")) { engine.autoAlignPair() }
+                    .controlSize(.small)
+                    .disabled(!engine.canAutoAlign)
+                    .help(L("Sets the offset from the speakers' measured delays; fine-tune with the clicks if needed"))
+            }
+            if let summary = latencySummary {
+                Text(summary).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
             }
 
             Toggle(L("Calibration clicks"), isOn: $engine.pairClicks).font(.caption)
             Text(hint).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(.top, 6)
+    }
+
+    /// "Delay: Defunc 1.75 s, Bedroom 8.84 s · auto +3 ms"
+    private var latencySummary: String? {
+        guard engine.pairIsActive else { return nil }
+        func side(_ dest: String, _ latency: Double?) -> String {
+            "\(Engine.displayName(dest)) " + (latency.map { String(format: "%.2f", $0) + L(" s") } ?? "…")
+        }
+        var s = L("Delay: %@, %@", side(engine.pairLeft, engine.pairLatencyL), side(engine.pairRight, engine.pairLatencyR))
+        if engine.pairAutoDrift, engine.pairDriftMs != 0 {
+            s += " · " + L("auto %@ ms", String(format: "%+.0f", engine.pairDriftMs))
+        }
+        return s
     }
 
     private var delayLabel: String {
@@ -210,11 +237,11 @@ struct StereoPairPanel: View {
         }
         return engine.pairClicks
             ? L("Every 10 s there is a long beep: first line up the beeps (« »), then the clicks (‹ ›). The slider holds back whichever speaker sounds first.")
-            : L("Turn on the clicks to line the speakers up. After a pause or rebuffering on Chromecast the offset may drift.")
+            : L("Press “Align automatically”, then fine-tune with the clicks if needed. Auto-correction keeps the pair aligned as a Chromecast drifts or rebuffers.")
     }
 
     private func nudge(_ ms: Double, _ label: String) -> some View {
-        Button(label) { engine.pairDelayMs = max(-20000, min(20000, engine.pairDelayMs + ms)) }
+        Button(label) { engine.setPairDelay(engine.pairDelayMs + ms) }
             .buttonStyle(.borderless)
             .help(L("%@ ms", "\(ms > 0 ? "+" : "")\(Int(ms))"))
     }

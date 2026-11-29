@@ -35,7 +35,6 @@
 "Calibration clicks" = "Клацання для налаштування";
 "Pick the speakers, then choose “Stereo pair” for an app. Sound arrives ≈2–5 s late." = "Обери колонки, потім у потрібної програми обери «Стереопара». Звук надходить із затримкою ≈2–5 с.";
 "Every 10 s there is a long beep: first line up the beeps (« »), then the clicks (‹ ›). The slider holds back whichever speaker sounds first." = "Раз на 10 с лунає довгий гудок: спершу суміщай гудки (кнопки « »), потім точніше клацання (‹ ›). Повзунок затримує ту колонку, що звучить раніше.";
-"Turn on the clicks to line the speakers up. After a pause or rebuffering on Chromecast the offset may drift." = "Увімкни клацання, щоб вирівняти колонки. Після паузи чи довантаження на Chromecast зсув може попливти.";
 "stereo pair: L — %@, R — %@" = "стереопара: Л — %@, П — %@";
 
 /* Status */
@@ -82,3 +81,13 @@
 "Check Automatically" = "Перевіряти автоматично";
 "Version %@" = "Версія %@";
 "Updates" = "Оновлення";
+
+/* Stereo pair drift */
+"Press “Align automatically”, then fine-tune with the clicks if needed. Auto-correction keeps the pair aligned as a Chromecast drifts or rebuffers." = "Натисни «Вирівняти автоматично», потім за бажання доведи клацаннями на слух. Автопідлаштування тримає пару вирівняною, коли Chromecast зсувається чи довантажує звук.";
+"Auto-correct drift" = "Автопідлаштування";
+"Follows the Chromecast's clock drift and rebuffering so the pair stays aligned" = "Стежить за дрейфом годинника Chromecast і довантаженнями, щоб пара лишалася вирівняною";
+"Align automatically" = "Вирівняти автоматично";
+"Sets the offset from the speakers' measured delays; fine-tune with the clicks if needed" = "Ставить зсув за виміряними затримками колонок; за потреби доведи клацаннями";
+" s" = " с";
+"Delay: %@, %@" = "Затримка: %@, %@";
+"auto %@ ms" = "авто %@ мс";

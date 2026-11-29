@@ -80,12 +80,60 @@ final class Engine: ObservableObject {
     /// Speaker for the left / right channel ("cast:…" or "airplay:…").
     @Published var pairLeft: String { didSet { pairSpeakersChanged() } }
     @Published var pairRight: String { didSet { pairSpeakersChanged() } }
-    /// How long the right speaker's feed is held back (negative: the left one), in ms.
-    @Published var pairDelayMs: Double {
+    /// How long the right speaker's feed is held back (negative: the left one), in ms — the
+    /// offset actually applied: the user's setting plus the automatic drift correction.
+    @Published private(set) var pairDelayMs: Double {
         didSet {
             UserDefaults.standard.set(pairDelayMs, forKey: "pairDelayMs")
             splitter?.delayMs = pairDelayMs
         }
+    }
+    /// The offset as last set by the user (slider, buttons, auto-align): drift is measured from here.
+    private var pairBaseMs: Double = 0
+    /// Keep the pair aligned automatically as a Chromecast drifts or rebuffers.
+    @Published var pairAutoDrift: Bool {
+        didSet { UserDefaults.standard.set(pairAutoDrift, forKey: "pairAutoDrift"); applyPairDrift() }
+    }
+    /// Automatic correction currently applied on top of the user's offset, in ms.
+    @Published private(set) var pairDriftMs: Double = 0
+    /// Each side's latency in seconds: measured for Chromecast, fixed for AirPlay.
+    @Published private(set) var pairLatencyL: Double?
+    @Published private(set) var pairLatencyR: Double?
+    private var driftL = DriftEstimator(), driftR = DriftEstimator()
+    private var fixedLatencyL: Double?, fixedLatencyR: Double?
+
+    /// The user set the offset (slider, nudge buttons): that alignment becomes the new reference.
+    func setPairDelay(_ ms: Double) {
+        pairBaseMs = max(-20_000, min(20_000, ms))
+        driftL.recalibrate(); driftR.recalibrate()
+        pairDriftMs = 0
+        pairDelayMs = pairBaseMs
+    }
+
+    /// Both latencies are known, so the offset can be computed instead of set by ear.
+    var canAutoAlign: Bool { pairIsActive && pairLatencyL != nil && pairLatencyR != nil }
+
+    /// Offset = left latency − right latency (positive holds back the right speaker).
+    func autoAlignPair() {
+        guard let l = pairLatencyL, let r = pairLatencyR else { return }
+        setPairDelay(((l - r) * 1000).rounded())
+    }
+
+    private func pairReport(left: Bool, sent: Double, position: Double, playing: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if left { driftL.add(time: now, sent: sent, position: position, playing: playing) }
+        else { driftR.add(time: now, sent: sent, position: position, playing: playing) }
+        pairLatencyL = fixedLatencyL ?? driftL.currentLatency
+        pairLatencyR = fixedLatencyR ?? driftR.currentLatency
+        applyPairDrift()
+    }
+
+    /// A side that plays later needs the other side held back by as much more.
+    private func applyPairDrift() {
+        let drift = pairAutoDrift ? ((driftL.correction - driftR.correction) * 1000) : 0
+        guard drift != pairDriftMs || pairDelayMs != pairBaseMs + drift else { return }
+        pairDriftMs = drift
+        pairDelayMs = pairBaseMs + drift
     }
     @Published var pairClicks = false { didSet { splitter?.clicks = pairClicks } }
 
@@ -197,6 +245,8 @@ final class Engine: ObservableObject {
         pairLeft = UserDefaults.standard.string(forKey: "pairLeft") ?? ""
         pairRight = UserDefaults.standard.string(forKey: "pairRight") ?? ""
         pairDelayMs = UserDefaults.standard.double(forKey: "pairDelayMs")
+        pairAutoDrift = UserDefaults.standard.object(forKey: "pairAutoDrift") as? Bool ?? true
+        pairBaseMs = pairDelayMs
         refresh()
         rescan()
         poll = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -328,6 +378,18 @@ final class Engine: ObservableObject {
                 }
             } catch { l.stop(); throw error }
             let split = StereoSplitSink(left: l.sink, right: r.sink)
+            // Drift is measured from the alignment the pair starts with.
+            pairBaseMs = pairDelayMs
+            driftL = DriftEstimator(); driftR = DriftEstimator()
+            pairDriftMs = 0
+            fixedLatencyL = l.fixedLatency; fixedLatencyR = r.fixedLatency
+            pairLatencyL = l.fixedLatency; pairLatencyR = r.fixedLatency
+            l.observeLatency? { [weak self] sent, position, playing in
+                Task { @MainActor in self?.pairReport(left: true, sent: sent, position: position, playing: playing) }
+            }
+            r.observeLatency? { [weak self] sent, position, playing in
+                Task { @MainActor in self?.pairReport(left: false, sent: sent, position: position, playing: playing) }
+            }
             split.delayMs = pairDelayMs
             split.clicks = pairClicks
             splitter = split
@@ -337,7 +399,10 @@ final class Engine: ObservableObject {
                 l.stop(); r.stop()
                 Task { @MainActor in
                     guard let self else { return }
-                    if self.splitter === split { self.splitter = nil; self.pairVolumeSetters = [:] }
+                    if self.splitter === split {
+                        self.splitter = nil; self.pairVolumeSetters = [:]
+                        self.pairLatencyL = nil; self.pairLatencyR = nil
+                    }
                     self.pairStatusL = nil; self.pairStatusR = nil
                 }
             }
@@ -352,6 +417,10 @@ final class Engine: ObservableObject {
         let sink: AudioSink
         let stop: () -> Void
         let setVolume: (Double) -> Void
+        /// Chromecast: subscribe to (audio seconds sent, reported position, playing) reports.
+        var observeLatency: ((@escaping (Double, Double, Bool) -> Void) -> Void)? = nil
+        /// AirPlay: its latency is ours to set and constant.
+        var fixedLatency: Double? = nil
     }
 
     /// Connects to a Chromecast or AirPlay speaker. `volumeKey` is where its volume is kept in `gains`.
@@ -391,7 +460,9 @@ final class Engine: ObservableObject {
             return NetworkSink(sink: server, stop: {
                 server.stop()
                 DispatchQueue.global().async { session.stop() }
-            }, setVolume: { session.setVolume($0) })
+            }, setVolume: { session.setVolume($0) }, observeLatency: { handler in
+                session.onPlayback = { position, state in handler(server.streamedSeconds(), position, state == "PLAYING") }
+            })
         }
         if dest.hasPrefix("airplay:") {
             let name = String(dest.dropFirst(8))
@@ -411,7 +482,7 @@ final class Engine: ObservableObject {
             report(L("connecting to “%@”…", name))
             session.start()
             return NetworkSink(sink: session, stop: { DispatchQueue.global().async { session.stop() } },
-                               setVolume: { session.setVolume($0) })
+                               setVolume: { session.setVolume($0) }, fixedLatency: AirPlaySession.latencySeconds)
         }
         throw UserError(L("Unknown destination %@.", dest))
     }
