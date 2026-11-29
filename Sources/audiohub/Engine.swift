@@ -88,52 +88,47 @@ final class Engine: ObservableObject {
             splitter?.delayMs = pairDelayMs
         }
     }
-    /// The offset as last set by the user (slider, buttons, auto-align): drift is measured from here.
-    private var pairBaseMs: Double = 0
+    /// The pair's offset arithmetic (user setting, drift estimators, auto-align); see PairAligner.
+    private var aligner = PairAligner(baseMs: 0)
     /// Keep the pair aligned automatically as a Chromecast drifts or rebuffers.
     @Published var pairAutoDrift: Bool {
-        didSet { UserDefaults.standard.set(pairAutoDrift, forKey: "pairAutoDrift"); applyPairDrift() }
+        didSet {
+            UserDefaults.standard.set(pairAutoDrift, forKey: "pairAutoDrift")
+            aligner.setAutoDrift(pairAutoDrift)
+            publishAligner()
+        }
     }
     /// Automatic correction currently applied on top of the user's offset, in ms.
     @Published private(set) var pairDriftMs: Double = 0
     /// Each side's latency in seconds: measured for Chromecast, fixed for AirPlay.
     @Published private(set) var pairLatencyL: Double?
     @Published private(set) var pairLatencyR: Double?
-    private var driftL = DriftEstimator(), driftR = DriftEstimator()
-    private var fixedLatencyL: Double?, fixedLatencyR: Double?
 
     /// The user set the offset (slider, nudge buttons): that alignment becomes the new reference.
     func setPairDelay(_ ms: Double) {
-        pairBaseMs = max(-20_000, min(20_000, ms))
-        driftL.recalibrate(); driftR.recalibrate()
-        pairDriftMs = 0
-        pairDelayMs = pairBaseMs
+        aligner.setOffset(ms)
+        publishAligner()
     }
 
     /// Both latencies are known, so the offset can be computed instead of set by ear.
-    var canAutoAlign: Bool { pairIsActive && pairLatencyL != nil && pairLatencyR != nil }
+    var canAutoAlign: Bool { pairIsActive && aligner.canAutoAlign }
 
-    /// Offset = left latency − right latency (positive holds back the right speaker).
     func autoAlignPair() {
-        guard let l = pairLatencyL, let r = pairLatencyR else { return }
-        setPairDelay(((l - r) * 1000).rounded())
+        aligner.autoAlign()
+        publishAligner()
     }
 
     private func pairReport(left: Bool, sent: Double, position: Double, playing: Bool) {
-        let now = ProcessInfo.processInfo.systemUptime
-        if left { driftL.add(time: now, sent: sent, position: position, playing: playing) }
-        else { driftR.add(time: now, sent: sent, position: position, playing: playing) }
-        pairLatencyL = fixedLatencyL ?? driftL.currentLatency
-        pairLatencyR = fixedLatencyR ?? driftR.currentLatency
-        applyPairDrift()
+        aligner.report(leftSide: left, time: ProcessInfo.processInfo.systemUptime,
+                       sent: sent, position: position, playing: playing)
+        publishAligner()
     }
 
-    /// A side that plays later needs the other side held back by as much more.
-    private func applyPairDrift() {
-        let drift = pairAutoDrift ? ((driftL.correction - driftR.correction) * 1000) : 0
-        guard drift != pairDriftMs || pairDelayMs != pairBaseMs + drift else { return }
-        pairDriftMs = drift
-        pairDelayMs = pairBaseMs + drift
+    private func publishAligner() {
+        if pairLatencyL != aligner.latencyL { pairLatencyL = aligner.latencyL }
+        if pairLatencyR != aligner.latencyR { pairLatencyR = aligner.latencyR }
+        if pairDriftMs != aligner.driftMs { pairDriftMs = aligner.driftMs }
+        if pairDelayMs != aligner.appliedMs { pairDelayMs = aligner.appliedMs }
     }
     @Published var pairClicks = false { didSet { splitter?.clicks = pairClicks } }
 
@@ -246,7 +241,7 @@ final class Engine: ObservableObject {
         pairRight = UserDefaults.standard.string(forKey: "pairRight") ?? ""
         pairDelayMs = UserDefaults.standard.double(forKey: "pairDelayMs")
         pairAutoDrift = UserDefaults.standard.object(forKey: "pairAutoDrift") as? Bool ?? true
-        pairBaseMs = pairDelayMs
+        aligner = PairAligner(baseMs: pairDelayMs, autoDrift: pairAutoDrift)
         refresh()
         rescan()
         poll = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -379,11 +374,9 @@ final class Engine: ObservableObject {
             } catch { l.stop(); throw error }
             let split = StereoSplitSink(left: l.sink, right: r.sink)
             // Drift is measured from the alignment the pair starts with.
-            pairBaseMs = pairDelayMs
-            driftL = DriftEstimator(); driftR = DriftEstimator()
-            pairDriftMs = 0
-            fixedLatencyL = l.fixedLatency; fixedLatencyR = r.fixedLatency
-            pairLatencyL = l.fixedLatency; pairLatencyR = r.fixedLatency
+            aligner = PairAligner(baseMs: pairDelayMs, autoDrift: pairAutoDrift,
+                                  fixedLatencyL: l.fixedLatency, fixedLatencyR: r.fixedLatency)
+            publishAligner()
             l.observeLatency? { [weak self] sent, position, playing in
                 Task { @MainActor in self?.pairReport(left: true, sent: sent, position: position, playing: playing) }
             }

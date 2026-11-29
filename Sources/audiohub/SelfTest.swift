@@ -29,6 +29,7 @@ enum SelfTest {
         ("stereoDelay", stereoDelay),
         ("stereoDriftSlew", stereoDriftSlew),
         ("driftEstimator", driftEstimator),
+        ("pairAlignment", pairAlignment),
         ("httpValidation", httpValidation),
         ("httpServerLive", httpServerLive),
         ("chromecastFixture", chromecastFixture),
@@ -1146,7 +1147,7 @@ enum SelfTest {
         var est = DriftEstimator()
         let base = 8.84, drift = 20e-6          // 20 ppm ≈ 72 ms/h (fastest drift seen)
         func trueLatency(_ t: Double) -> Double { base + drift * t + (t >= 1_800 ? 0.3 : 0) }   // +300 ms rebuffer
-        var worstTrack = 0.0, worstConsistency = 0.0, changes = 0, last = 0.0
+        var worstTrack = 0.0, worstEarly = 0.0, worstConsistency = 0.0, changes = 0, last = 0.0
         var refError = 0.0, rebufferErr = 1.0, recalErr = 1.0
         var recalTruth: Double?
         for t in 0 ..< 3_600 {
@@ -1159,11 +1160,12 @@ enum SelfTest {
             est.add(time: time, sent: sent, position: sent - trueLatency(time) - noise, playing: !buffering)
             if !hadReference, let r = est.reference { refError = abs(r - trueLatency(time - 60)) }   // ref ≈ window centre
             if let lat = est.latency, let ref = est.reference {
-                // Latency estimate vs truth half a window back (the median's natural lag). For a
-                // minute after the rebuffer "60 s back" still points before the jump, so that
-                // stretch is checked separately (rebufferErr).
+                // The estimate is extrapolated to now, so compare with the current true latency.
+                // The minute after the rebuffer is checked separately (rebufferErr).
                 let settledAfterJump = !(1_800 ..< 1_870).contains(t)
-                if settledAfterJump { worstTrack = max(worstTrack, abs(lat - trueLatency(time - 60))) }
+                // Estimates start after 11 reports; the window is full (121) about 2 min into playback.
+                if t < 12 + 15 + 121 { worstEarly = max(worstEarly, abs(lat - trueLatency(time))) }
+                else if settledAfterJump { worstTrack = max(worstTrack, abs(lat - trueLatency(time))) }
                 worstConsistency = max(worstConsistency, abs(est.correction - (lat - ref)))
             }
             if t == 1_840 { rebufferErr = abs((est.latency ?? 0) - trueLatency(time - 10)) }
@@ -1171,7 +1173,10 @@ enum SelfTest {
             if t == 3_599, let rt = recalTruth { recalErr = abs(est.correction - (trueLatency(time - 60) - rt)) }
             if est.correction != last { changes += 1; last = est.correction }
         }
-        check("drift estimator: latency tracked within ±3 ms for an hour (worst \(String(format: "%.1f", worstTrack * 1000)) ms)", worstTrack < 0.003)
+        // ±4 ms: this noise is heavier than measured on a real speaker; the requirement that
+        // matters is the pair's misalignment (pairAlignment, ±5 ms).
+        check("drift estimator: latency tracked within ±4 ms once the window is full (worst \(String(format: "%.1f", worstTrack * 1000)) ms)", worstTrack < 0.004)
+        check("drift estimator: early estimates (first 2 min, growing window) within ±5 ms (worst \(String(format: "%.1f", worstEarly * 1000)) ms)", worstEarly < 0.005)
         check("drift estimator: correction = latency − reference within the 1 ms deadband (worst \(String(format: "%.2f", worstConsistency * 1000)) ms)",
               worstConsistency <= 0.001 + 1e-9)
         check("drift estimator: reference within ±2 ms of the true latency (\(String(format: "%.1f", refError * 1000)) ms)", refError < 0.002)
@@ -1202,19 +1207,96 @@ enum SelfTest {
             let pts = rows.filter { $0.3 && $0.0 > 20 }.map { ($0.0, $0.1 - $0.2) }
             let n = Double(pts.count), mt = pts.map(\.0).reduce(0, +) / n, ml = pts.map(\.1).reduce(0, +) / n
             let slope = pts.map { ($0.0 - mt) * ($0.1 - ml) }.reduce(0, +) / pts.map { ($0.0 - mt) * ($0.0 - mt) }.reduce(0, +)
-            var real = DriftEstimator(), worst = 0.0, checked = 0
+            var real = DriftEstimator(), worst = 0.0, worstEarly = 0.0, checked = 0
+            let windowFull = (rows.first { $0.3 }?.0 ?? 0) + real.settle + Double(real.window)
             for (t, sent, pos, playing) in rows {
                 real.add(time: t, sent: sent, position: pos, playing: playing)
-                if let lat = real.latency { worst = max(worst, abs(lat - (ml + slope * (t - 60 - mt)))); checked += 1 }
+                guard let lat = real.latency else { continue }
+                let err = abs(lat - (ml + slope * (t - mt)))
+                if t >= windowFull { worst = max(worst, err); checked += 1 } else { worstEarly = max(worstEarly, err) }
             }
-            check("drift estimator, real Xiaomi reports: within ±2 ms of the trend (worst \(String(format: "%.2f", worst * 1000)) ms over \(checked) estimates)",
-                  checked > 60 && worst < 0.002)
+            // ±3 ms: the recording is shorter than the 5 min needed to estimate the drift rate, so
+            // the window median's ~1 ms lag behind "now" is included.
+            check("drift estimator, real Xiaomi reports: within ±3 ms of the trend once the window is full (worst \(String(format: "%.2f", worst * 1000)) ms over \(checked) estimates)",
+                  checked > 60 && worst < 0.003)
+            check("drift estimator, real Xiaomi reports: early estimates within ±5 ms (worst \(String(format: "%.2f", worstEarly * 1000)) ms)", worstEarly < 0.005)
         } else {
             check("fixture: chromecast-latency-xiaomi.txt present", false, "not found at \(url.path)")
         }
         var paused = DriftEstimator()
         for t in 0 ..< 600 { paused.add(time: Double(t), sent: Double(t) + 9, position: 0, playing: false) }
         check("drift estimator: ignores reports while not playing", paused.correction == 0 && paused.latency == nil)
+    }
+
+    /// End to end: for every second of an hour, when does the same sample come out of the left and
+    /// the right speaker? (true latency of that speaker + the delay AudioHub applies to its side).
+    /// The difference must stay near zero for every arrangement of speakers.
+    static func pairAlignment() {
+        struct Side {
+            let cast: Bool
+            let base: Double, ppm: Double
+            let rebufferAt: Int?, rebuffer: Double
+            func latency(_ t: Double) -> Double {
+                guard cast else { return AirPlaySession.latencySeconds }
+                return base + ppm * 1e-6 * t + ((rebufferAt.map { t >= Double($0) } ?? false) ? rebuffer : 0)
+            }
+            func buffering(_ t: Int) -> Bool { cast && ((3 ..< 10).contains(t) || (rebufferAt.map { (t >= $0) && (t < $0 + 5) } ?? false)) }
+        }
+        let cast = { (base: Double, ppm: Double, rebufferAt: Int?) in Side(cast: true, base: base, ppm: ppm, rebufferAt: rebufferAt, rebuffer: 0.25) }
+        let airplay = Side(cast: false, base: 0, ppm: 0, rebufferAt: nil, rebuffer: 0)
+
+        /// Runs one hour; returns the worst misalignment (ms) outside the minute after a rebuffer.
+        /// `flipSign` is a control that applies the drift correction with the wrong sign.
+        func run(_ l: Side, _ r: Side, autoDrift: Bool = true, autoAlign: Bool = true, flipSign: Bool = false, seed: UInt64) -> Double {
+            var rng = SeededRandom(state: seed)
+            var a = PairAligner(baseMs: 0, autoDrift: autoDrift,
+                                fixedLatencyL: l.cast ? nil : AirPlaySession.latencySeconds,
+                                fixedLatencyR: r.cast ? nil : AirPlaySession.latencySeconds)
+            var worst = 0.0
+            for t in 0 ..< 3_600 {
+                let time = Double(t)
+                for (side, isLeft) in [(l, true), (r, false)] where side.cast {
+                    let lat = side.latency(time), sent = time + lat
+                    a.report(leftSide: isLeft, time: time, sent: sent,
+                             position: sent - lat - rng.gaussian() * 0.0075, playing: !side.buffering(t))
+                }
+                if t == 40 {
+                    // Align: automatically, or as a user would by ear (exactly, from the true latencies).
+                    if autoAlign { a.autoAlign() } else { a.setOffset((l.latency(time) - r.latency(time)) * 1000) }
+                }
+                guard t > 45 else { continue }
+                let applied = flipSign ? a.baseMs - a.driftMs : a.appliedMs
+                let delayL = max(-applied, 0) / 1000, delayR = max(applied, 0) / 1000
+                let misalign = (l.latency(time) + delayL) - (r.latency(time) + delayR)
+                let afterRebuffer = [l.rebufferAt, r.rebufferAt].compactMap { $0 }.contains { t >= $0 && t < $0 + 60 }
+                if !afterRebuffer, abs(misalign) * 1000 > worst {
+                    worst = abs(misalign) * 1000
+                    if ProcessInfo.processInfo.environment["PAIR_DEBUG"] != nil {
+                        let estL = a.latencyL ?? 0, estR = a.latencyR ?? 0
+                        print(String(format: "      t=%d misalign=%.2f ms  L err=%.2f  R err=%.2f  drift=%.2f  rateL=%.1f rateR=%.1f ppm", t, misalign * 1000,
+                                     (estL - l.latency(time)) * 1000, (estR - r.latency(time)) * 1000, a.driftMs, a.left.rate * 1e6, a.right.rate * 1e6))
+                    }
+                }
+            }
+            return worst
+        }
+        let cases: [(String, Side, Side)] = [
+            ("Chromecast left + AirPlay right", cast(8.84, 20, 1_800), airplay),
+            ("AirPlay left + Chromecast right", airplay, cast(8.84, 20, 1_800)),
+            ("two Chromecasts drifting apart, rebuffer on the right", cast(8.84, 20, nil), cast(5.2, -15, 2_000)),
+            ("two AirPlay speakers", airplay, airplay),
+        ]
+        for (i, (name, l, r)) in cases.enumerated() {
+            let w = run(l, r, seed: UInt64(10 + i))
+            check("pair alignment, \(name): within ±5 ms for an hour (worst \(String(format: "%.1f", w)) ms)", w < 5)
+        }
+        let byEar = run(cast(8.84, 20, nil), airplay, autoAlign: false, seed: 7)
+        check("pair alignment, set by ear then left to drift correction: within ±5 ms (worst \(String(format: "%.1f", byEar)) ms)", byEar < 5)
+        // Controls: the check must catch a missing or wrong-signed correction.
+        let noCorrection = run(cast(8.84, 20, nil), airplay, autoDrift: false, seed: 8)
+        check("pair alignment control: without drift correction it drifts (\(String(format: "%.0f", noCorrection)) ms in an hour)", noCorrection > 40)
+        let flipped = run(airplay, cast(8.84, 20, nil), flipSign: true, seed: 9)
+        check("pair alignment control: a wrong sign doubles the error (\(String(format: "%.0f", flipped)) ms)", flipped > 80)
     }
 
     // MARK: ALAC

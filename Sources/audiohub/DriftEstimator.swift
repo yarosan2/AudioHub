@@ -13,7 +13,10 @@ import Foundation
 /// median of a sliding window (121 reports ≈ 2 min; drift moves ~0.3 ms/min, so the lag is
 /// small), a sudden jump (a rebuffer: the median of the last `jumpWindow` reports differs by
 /// more than `jumpThreshold`) restarts the window from the recent reports so it is followed in
-/// seconds rather than minutes, changes smaller than `deadband`
+/// seconds rather than minutes. A window median describes the latency at the window's centre,
+/// about a minute ago; with steady drift that lags by ~1–2 ms, so the drift rate is estimated
+/// from medians at least `slopeSpan` apart and the latency is extrapolated to now. Changes
+/// smaller than `deadband`
 /// are ignored so residual noise doesn't make the offset wander, and reports while not
 /// PLAYING (and the first `settle` seconds of playback, while the speaker fills its buffer)
 /// are skipped.
@@ -26,6 +29,12 @@ struct DriftEstimator {
     let deadband: Double
 
     private var samples: [Double] = []
+    private var sampleTimes: [TimeInterval] = []
+    /// (window-centre time, median) history for the drift rate.
+    private var centres: [(time: TimeInterval, latency: Double)] = []
+    let slopeSpan: TimeInterval = 300
+    /// Estimated drift rate (seconds of latency per second); 0 until `slopeSpan` of history.
+    private(set) var rate: Double = 0
     private var playingSince: TimeInterval?
     private(set) var reference: Double?
     private(set) var latency: Double?
@@ -55,28 +64,99 @@ struct DriftEstimator {
         if playingSince == nil { playingSince = time }
         guard time - playingSince! >= settle else { return }
         samples.append(sent - position)
-        if samples.count > window { samples.removeFirst(samples.count - window) }
+        sampleTimes.append(time)
+        if samples.count > window {
+            samples.removeFirst(samples.count - window)
+            sampleTimes.removeFirst(sampleTimes.count - window)
+        }
         if samples.count > jumpWindow * 2, let latency,
            abs(Self.median(samples.suffix(jumpWindow)) - latency) > jumpThreshold {
             samples = Array(samples.suffix(jumpWindow))    // a jump: follow the new level now
+            sampleTimes = Array(sampleTimes.suffix(jumpWindow))
+            centres.removeAll()                            // the old trend no longer applies
+            rate = 0
         }
-        // Full window, or the short window right after a jump (once we already have a level).
-        guard samples.count == window || (latency != nil && samples.count >= jumpWindow) else { return }
-        latency = Self.median(samples[...])
-        if reference == nil { reference = latency }
+        // An estimate from `jumpWindow` reports on; the window grows to its full size.
+        guard samples.count >= jumpWindow else { return }
+        let median = Self.median(samples[...])
+        let centre = (sampleTimes.first! + sampleTimes.last!) / 2
+        centres.append((centre, median))
+        centres.removeAll { centre - $0.time > slopeSpan * 3 }
+        if let oldest = centres.first, centre - oldest.time >= slopeSpan {
+            rate = max(-1e-4, min(1e-4, (median - oldest.latency) / (centre - oldest.time)))   // ≤ 100 ppm
+        }
+        latency = median + rate * (time - centre)          // extrapolated from the window centre to now
+        // Without a user calibration, wait for a full window so the reference is precise.
+        if reference == nil, samples.count >= window { reference = latency }
         update()
     }
 
-    /// Best current latency: the full-window median, or a quick one from at least `jumpWindow`
-    /// reports while the window is still filling (for aligning the speakers right away).
-    var currentLatency: Double? {
-        if let latency { return latency }
-        return samples.count >= jumpWindow ? Self.median(samples[...]) : nil
-    }
+    /// Best current latency (available after `jumpWindow` reports; more precise as the window fills).
+    var currentLatency: Double? { latency }
 
     /// Make the current latency the new zero (the user just lined the speakers up by ear).
+    /// The reference is the *same* estimate an auto-align just used, so its error cancels: the
+    /// offset then always equals the difference of the two sides' current estimates.
     mutating func recalibrate() {
         reference = latency
         correction = 0
+    }
+}
+
+/// Stereo-pair offset arithmetic, separate from UI and networking so it can be tested end to end.
+///
+/// `appliedMs` > 0 holds back the right speaker, < 0 the left. Each side's latency is measured
+/// (Chromecast) or fixed (AirPlay). Alignment means
+///     latencyL + delayL == latencyR + delayR,
+/// so the offset is latencyL − latencyR, and when a side's latency grows by Δ (drift, rebuffer)
+/// the offset must change by +Δ for the left side and −Δ for the right.
+struct PairAligner {
+    private(set) var baseMs: Double
+    private(set) var driftMs: Double = 0
+    private(set) var autoDrift: Bool
+    let fixedLatencyL: Double?
+    let fixedLatencyR: Double?
+    private(set) var left = DriftEstimator()
+    private(set) var right = DriftEstimator()
+
+    init(baseMs: Double, autoDrift: Bool = true, fixedLatencyL: Double? = nil, fixedLatencyR: Double? = nil) {
+        self.baseMs = baseMs
+        self.autoDrift = autoDrift
+        self.fixedLatencyL = fixedLatencyL
+        self.fixedLatencyR = fixedLatencyR
+    }
+
+    /// The offset to apply: the user's setting plus the automatic correction.
+    var appliedMs: Double { baseMs + driftMs }
+    var latencyL: Double? { fixedLatencyL ?? left.currentLatency }
+    var latencyR: Double? { fixedLatencyR ?? right.currentLatency }
+    var canAutoAlign: Bool { latencyL != nil && latencyR != nil }
+
+    /// The user set the offset: that alignment becomes the reference for drift.
+    mutating func setOffset(_ ms: Double) {
+        baseMs = max(-20_000, min(20_000, ms))
+        left.recalibrate(); right.recalibrate()
+        driftMs = 0
+    }
+
+    mutating func autoAlign() {
+        guard let l = latencyL, let r = latencyR else { return }
+        setOffset(((l - r) * 1000).rounded())
+    }
+
+    mutating func setAutoDrift(_ on: Bool) {
+        autoDrift = on
+        updateDrift()
+    }
+
+    /// A playback report from the Chromecast on the given side (`time`: monotonic seconds).
+    mutating func report(leftSide: Bool, time: TimeInterval, sent: Double, position: Double, playing: Bool) {
+        if leftSide { left.add(time: time, sent: sent, position: position, playing: playing) }
+        else { right.add(time: time, sent: sent, position: position, playing: playing) }
+        updateDrift()
+    }
+
+    private mutating func updateDrift() {
+        driftMs = autoDrift ? (left.correction - right.correction) * 1000 : 0
     }
 }
