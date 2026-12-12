@@ -4,4 +4,4 @@ target/*
 !target/build_release.bat
 *.log
 *.wav
-.DS_Store
+.DS_Storedist/
