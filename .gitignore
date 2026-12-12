@@ -1,0 +1,6 @@
+target/*
+!target/build.bat
+!target/build_test.bat
+*.log
+*.wav
+.DS_Store
